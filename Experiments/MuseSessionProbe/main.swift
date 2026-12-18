@@ -46,7 +46,7 @@ final class Probe: NSObject, NSApplicationDelegate, WKUIDelegate {
             web.bottomAnchor.constraint(equalTo: panel.bottomAnchor)
         ])
         window.minSize = NSSize(width: 620, height: 440)
-        window.title = "Opero · Muse Session Test 3"
+        window.title = "Opero · Muse Session Test 4"
         window.contentView = panel
         window.center()
         window.makeKeyAndOrderFront(nil)
@@ -85,7 +85,8 @@ final class Probe: NSObject, NSApplicationDelegate, WKUIDelegate {
         Task { @MainActor in
             defer { backgroundCheckRunning = false }
             let deadline = Date().addingTimeInterval(12)
-            var clicked = Set<String>()
+            var openedWithShortcut = false
+            var clickedGeneral = false
             var reason = "No Usage card appeared."
             repeat {
                 guard web.url?.scheme == "https", web.url?.host == "muse.ai" else {
@@ -94,9 +95,8 @@ final class Probe: NSObject, NSApplicationDelegate, WKUIDelegate {
                 }
                 do {
                     let values = try await web.callAsyncJavaScript(
-                        Self.usageBody, arguments: ["clickedMenu": clicked.contains("menu"),
-                                                    "clickedSettings": clicked.contains("settings"),
-                                                    "clickedGeneral": clicked.contains("general")],
+                        Self.usageBody, arguments: ["openedWithShortcut": openedWithShortcut,
+                                                    "clickedGeneral": clickedGeneral],
                         in: nil, contentWorld: .defaultClient
                     ) as? [String: Any]
                     if let remaining = (values?["remaining"] as? NSNumber)?.intValue,
@@ -106,15 +106,20 @@ final class Probe: NSObject, NSApplicationDelegate, WKUIDelegate {
                         status.toolTip = status.stringValue
                         return
                     }
-                    if let step = values?["step"] as? String,
-                       ["menu", "settings", "general"].contains(step),
+                    if values?["step"] as? String == "shortcut" {
+                        guard sendSettingsShortcut() else {
+                            reason = "Keep the Muse window active so it can receive Command-comma."
+                            break
+                        }
+                        openedWithShortcut = true
+                    } else if values?["step"] as? String == "general",
                        let x = (values?["x"] as? NSNumber)?.doubleValue,
                        let y = (values?["y"] as? NSNumber)?.doubleValue {
                         guard clickInWebView(x: x, y: y) else {
                             reason = "Keep the test window active during the check."
                             break
                         }
-                        clicked.insert(step)
+                        clickedGeneral = true
                     }
                     if let detail = values?["reason"] as? String { reason = detail }
                 } catch {
@@ -125,6 +130,23 @@ final class Probe: NSObject, NSApplicationDelegate, WKUIDelegate {
             status.stringValue = "Check stopped: \(reason) Open Settings → General manually to retry."
             status.toolTip = status.stringValue
         }
+    }
+
+    @MainActor
+    func sendSettingsShortcut() -> Bool {
+        guard window.isKeyWindow, window.isVisible, NSApp.isActive,
+              window.makeFirstResponder(web) else { return false }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard let down = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+                                         timestamp: now, windowNumber: window.windowNumber, context: nil,
+                                         characters: ",", charactersIgnoringModifiers: ",", isARepeat: false, keyCode: 43),
+              let up = NSEvent.keyEvent(with: .keyUp, location: .zero, modifierFlags: .command,
+                                       timestamp: now + 0.01, windowNumber: window.windowNumber, context: nil,
+                                       characters: ",", charactersIgnoringModifiers: ",", isARepeat: false, keyCode: 43)
+        else { return false }
+        window.sendEvent(down)
+        window.sendEvent(up)
+        return true
     }
 
     @MainActor
@@ -217,39 +239,8 @@ final class Probe: NSObject, NSApplicationDelegate, WKUIDelegate {
           return {reason: 'Settings opened but Usage is not ready.'};
         }
         if (dialogs.length) return {reason: 'Another dialog is open.'};
-        if (!clickedSettings) {
-          const menuParents = query(document, '[role="menu"],[role="listbox"],[data-state="open"][data-side]');
-          const candidates = menuParents.flatMap(m =>
-            query(m, controls + ',a,[role="option"],[data-slot="dropdown-menu-item"],[tabindex="0"]'));
-          const unique = new Set(candidates.length ? candidates : query(document, controls + ',a'));
-          const settings = [...unique].filter(e => hasName(e, /^(?:설정|settings)$/i));
-          const pressed = pressUnique(settings, 'settings');
-          if (pressed) return pressed;
-        }
-        if (!clickedMenu && !clickedSettings) {
-          const menu = query(document, 'button,[role="button"]').filter(e => {
-            const rect = e.getBoundingClientRect();
-            return rect.left < Math.min(180, innerWidth / 3) && rect.bottom > innerHeight * 0.65 &&
-              hasName(e, /^(?:메뉴(?:\s*열기)?|더\s*보기|열기\s*메뉴|설정\s*메뉴|menu|open menu|main menu|more|more options|settings menu|account menu|profile menu)$/i);
-          });
-          let pressed = pressUnique(menu, 'menu');
-          if (pressed) return pressed;
-          if (menu.length === 0) {
-            // Muse's icon-only sidebar menu is the last control at bottom-left.
-            const corner = query(document, 'button,[role="button"]').filter(e => {
-              const r = e.getBoundingClientRect();
-              return r.left >= 0 && r.right <= Math.min(100, innerWidth / 5) &&
-                r.top >= innerHeight - 85 && r.bottom <= innerHeight &&
-                r.width >= 20 && r.height >= 20 && r.height <= 75 &&
-                !norm(e.innerText) && !e.closest('form, [role="dialog"]') && !!e.querySelector('svg');
-            });
-            pressed = pressUnique(corner, 'menu');
-            if (pressed) return pressed;
-          }
-          return {reason: 'Could not identify one menu button.'};
-        }
-        return {reason: clickedSettings ? 'Settings button was pressed but no Usage panel appeared.'
-                                        : 'Menu button was pressed but no unique Settings item appeared.'};
+        if (!openedWithShortcut) return {step: 'shortcut', reason: 'Opening Settings with Command-comma.'};
+        return {reason: 'Command-comma was sent but the Settings panel did not appear.'};
     """#
 }
 
