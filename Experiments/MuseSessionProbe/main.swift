@@ -16,6 +16,13 @@ final class Probe: NSObject, NSApplicationDelegate, WKUIDelegate {
     }()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let mainMenu = NSMenu()
+        let appItem = NSMenuItem()
+        mainMenu.addItem(appItem)
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "Quit Muse Session Test", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appItem.submenu = appMenu
+        NSApp.mainMenu = mainMenu
         let panel = NSView()
         let open = NSButton(title: "Open Muse", target: self, action: #selector(openMuse))
         let read = NSButton(title: "Check Usage", target: self, action: #selector(readUsage))
