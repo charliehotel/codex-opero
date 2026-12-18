@@ -9,6 +9,8 @@ final class Probe: NSObject, NSApplicationDelegate, WKUIDelegate {
     var backgroundCheckRunning = false
     var detachedProbe: WKWebView?
     var detachedRun: UUID?
+    let menuBar = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    let menuNote = NSMenuItem(title: "Not checked", action: nil, keyEquivalent: "")
     let home = URL(string: "https://muse.ai/")!
     lazy var web: WKWebView = {
         let config = WKWebViewConfiguration()
@@ -49,15 +51,32 @@ final class Probe: NSObject, NSApplicationDelegate, WKUIDelegate {
             web.bottomAnchor.constraint(equalTo: panel.bottomAnchor)
         ])
         window.minSize = NSSize(width: 620, height: 440)
-        window.title = "Opero · Muse Session Test 5"
+        window.title = "Opero · Muse Session Test 6"
+        window.isReleasedWhenClosed = false
         window.contentView = panel
         window.center()
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-        openMuse()
+        let menu = NSMenu()
+        menuBar.button?.title = "Muse —"
+        menu.addItem(menuNote)
+        menu.addItem(.separator())
+        let refresh = NSMenuItem(title: "Check Usage", action: #selector(testBackgroundUsage), keyEquivalent: "")
+        refresh.target = self
+        menu.addItem(refresh)
+        let login = NSMenuItem(title: "Open Muse Login…", action: #selector(showLogin), keyEquivalent: "")
+        login.target = self
+        menu.addItem(login)
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Quit Muse Test", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        menuBar.menu = menu
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    @objc func showLogin() {
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        if web.url == nil { openMuse() }
+    }
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
@@ -80,10 +99,13 @@ final class Probe: NSObject, NSApplicationDelegate, WKUIDelegate {
         guard !backgroundCheckRunning, detachedRun == nil else { return }
         let config = WKWebViewConfiguration()
         config.websiteDataStore = WKWebsiteDataStore.default()
+        config.preferences.inactiveSchedulingPolicy = .none
         let probe = WKWebView(frame: NSRect(x: 0, y: 0, width: 1040, height: 700), configuration: config)
         let run = UUID()
         detachedProbe = probe
         detachedRun = run
+        menuBar.button?.title = "Muse …"
+        menuNote.title = "Checking usage without opening a window…"
         status.stringValue = "Checking in a separate web view with no window…"
         status.toolTip = nil
         probe.load(URLRequest(url: home, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 14))
@@ -116,7 +138,7 @@ final class Probe: NSObject, NSApplicationDelegate, WKUIDelegate {
                         if let remaining = (values?["remaining"] as? NSNumber)?.intValue,
                            let reset = values?["reset"] as? String,
                            let topup = values?["topup"] as? String {
-                            self.completeBackground(run, message: "Background check passed · Weekly \(remaining)% left · \(reset) · \(topup)")
+                            self.completeBackground(run, message: "Weekly \(remaining)% left · \(reset) · \(topup)", remaining: remaining)
                             return
                         }
                         let step = values?["step"] as? String
@@ -145,11 +167,13 @@ final class Probe: NSObject, NSApplicationDelegate, WKUIDelegate {
         }
     }
 
-    func completeBackground(_ run: UUID, message: String) {
+    func completeBackground(_ run: UUID, message: String, remaining: Int? = nil) {
         guard detachedRun == run else { return }
         detachedRun = nil
         detachedProbe?.stopLoading()
         detachedProbe = nil
+        menuBar.button?.title = remaining.map { "Muse ($0)%" } ?? "Muse —"
+        menuNote.title = message
         status.stringValue = message
         status.toolTip = message
     }
@@ -165,8 +189,8 @@ final class Probe: NSObject, NSApplicationDelegate, WKUIDelegate {
 
     static let backgroundShortcut = #"""
         if (location.origin !== 'https://muse.ai') return false;
-        const target = document.activeElement || document.body;
-        if (!target || target.matches('input, textarea, [contenteditable="true"]')) return false;
+        const target = document.body;
+        if (!target || document.querySelector('input[type="password"]')) return false;
         const options = { key: ',', code: 'Comma', metaKey: true, bubbles: true, cancelable: true, composed: true };
         target.dispatchEvent(new KeyboardEvent('keydown', options));
         target.dispatchEvent(new KeyboardEvent('keyup', options));
@@ -347,5 +371,5 @@ final class Probe: NSObject, NSApplicationDelegate, WKUIDelegate {
 let app = NSApplication.shared
 let delegate = Probe()
 app.delegate = delegate
-app.setActivationPolicy(.regular)
+app.setActivationPolicy(.accessory)
 withExtendedLifetime(delegate) { app.run() }
