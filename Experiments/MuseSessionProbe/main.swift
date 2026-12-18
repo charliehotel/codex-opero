@@ -7,6 +7,8 @@ final class Probe: NSObject, NSApplicationDelegate, WKUIDelegate {
                           backing: .buffered, defer: false)
     let status = NSTextField(labelWithString: "Sign in on Muse if needed, then open Settings → General.")
     var backgroundCheckRunning = false
+    var detachedProbe: WKWebView?
+    var detachedRun: UUID?
     let home = URL(string: "https://muse.ai/")!
     lazy var web: WKWebView = {
         let config = WKWebViewConfiguration()
@@ -27,9 +29,10 @@ final class Probe: NSObject, NSApplicationDelegate, WKUIDelegate {
         let panel = NSView()
         let open = NSButton(title: "Open Muse", target: self, action: #selector(openMuse))
         let read = NSButton(title: "Check Usage", target: self, action: #selector(readUsage))
+        let detached = NSButton(title: "Test Background Usage", target: self, action: #selector(testBackgroundUsage))
         status.lineBreakMode = .byTruncatingTail
         status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let bar = NSStackView(views: [open, read, status])
+        let bar = NSStackView(views: [open, read, detached, status])
         bar.orientation = .horizontal
         bar.spacing = 10
         bar.translatesAutoresizingMaskIntoConstraints = false
@@ -46,7 +49,7 @@ final class Probe: NSObject, NSApplicationDelegate, WKUIDelegate {
             web.bottomAnchor.constraint(equalTo: panel.bottomAnchor)
         ])
         window.minSize = NSSize(width: 620, height: 440)
-        window.title = "Opero · Muse Session Test 4"
+        window.title = "Opero · Muse Session Test 5"
         window.contentView = panel
         window.center()
         window.makeKeyAndOrderFront(nil)
@@ -73,8 +76,105 @@ final class Probe: NSObject, NSApplicationDelegate, WKUIDelegate {
         startCheck()
     }
 
+    @objc func testBackgroundUsage() {
+        guard !backgroundCheckRunning, detachedRun == nil else { return }
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = WKWebsiteDataStore.default()
+        let probe = WKWebView(frame: NSRect(x: 0, y: 0, width: 1040, height: 700), configuration: config)
+        let run = UUID()
+        detachedProbe = probe
+        detachedRun = run
+        status.stringValue = "Checking in a separate web view with no window…"
+        status.toolTip = nil
+        probe.load(URLRequest(url: home, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 14))
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
+            self?.completeBackground(run, message: "Background check timed out. No new value.")
+        }
+
+        Task { @MainActor [weak self, weak probe] in
+            guard let self, let probe else { return }
+            var triedShortcut = false
+            var everReady = false
+            var everGeneral = false
+            var signedOut = false
+            let deadline = Date().addingTimeInterval(16)
+            repeat {
+                guard self.detachedRun == run else { return }
+                if let url = probe.url, url.scheme == "https", url.host == "muse.ai", !probe.isLoading {
+                    do {
+                        let state = try await probe.callAsyncJavaScript(Self.backgroundState, arguments: [:],
+                                                                      in: nil, contentWorld: .defaultClient) as? [String: Any]
+                        guard self.detachedRun == run else { return }
+                        signedOut = state?["signin"] as? Bool == true
+                        if signedOut { break }
+                        everReady = everReady || state?["ready"] as? Bool == true
+                        let values = try await probe.callAsyncJavaScript(Self.usageBody,
+                            arguments: ["openedWithShortcut": triedShortcut, "clickedGeneral": false],
+                            in: nil, contentWorld: .defaultClient) as? [String: Any]
+                        guard self.detachedRun == run else { return }
+                        if let remaining = (values?["remaining"] as? NSNumber)?.intValue,
+                           let reset = values?["reset"] as? String,
+                           let topup = values?["topup"] as? String {
+                            self.completeBackground(run, message: "Background check passed · Weekly \(remaining)% left · \(reset) · \(topup)")
+                            return
+                        }
+                        let step = values?["step"] as? String
+                        if step == "general" { everGeneral = true }
+                        if !triedShortcut, everReady, step == "shortcut" {
+                            triedShortcut = true
+                            _ = try await probe.callAsyncJavaScript(Self.backgroundShortcut, arguments: [:],
+                                                                   in: nil, contentWorld: .page)
+                        }
+                    } catch {
+                        // A loading or suspended web process can reject script evaluation.
+                    }
+                } else if let url = probe.url, url.scheme == "https", let host = url.host, host != "muse.ai" {
+                    signedOut = true
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(500))
+            } while Date() < deadline
+            let reason: String
+            if signedOut { reason = "Muse sign-in required. Test stopped; no login attempted." }
+            else if everGeneral { reason = "Background Settings opened, but General did not show a Usage card." }
+            else if triedShortcut { reason = "Background page loaded, but Command-comma did not open Usage." }
+            else if !everReady { reason = "Background Muse page did not reach the signed-in chat." }
+            else { reason = "Background Usage was unavailable. No new value." }
+            self.completeBackground(run, message: reason)
+        }
+    }
+
+    func completeBackground(_ run: UUID, message: String) {
+        guard detachedRun == run else { return }
+        detachedRun = nil
+        detachedProbe?.stopLoading()
+        detachedProbe = nil
+        status.stringValue = message
+        status.toolTip = message
+    }
+
+    static let backgroundState = #"""
+        if (location.origin !== 'https://muse.ai') return {signin: true};
+        const shown = el => !!el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden';
+        const signin = /^(?:\/login|\/signin|\/auth)(?:\/|$)/i.test(location.pathname) ||
+                         [...document.querySelectorAll('input[type="password"]')].some(shown);
+        const ready = [...document.querySelectorAll('[contenteditable="true"],textarea,[role="textbox"]')].some(shown);
+        return {signin, ready};
+    """#
+
+    static let backgroundShortcut = #"""
+        if (location.origin !== 'https://muse.ai') return false;
+        const target = document.activeElement || document.body;
+        if (!target || target.matches('input, textarea, [contenteditable="true"]')) return false;
+        const options = { key: ',', code: 'Comma', metaKey: true, bubbles: true, cancelable: true, composed: true };
+        target.dispatchEvent(new KeyboardEvent('keydown', options));
+        target.dispatchEvent(new KeyboardEvent('keyup', options));
+        return true;
+    """#
+
     func startCheck() {
-        guard !backgroundCheckRunning else { return }
+        guard !backgroundCheckRunning, detachedRun == nil else { return }
         guard web.url?.scheme == "https", web.url?.host == "muse.ai" else {
             status.stringValue = "Sign in on Muse before checking."
             return
