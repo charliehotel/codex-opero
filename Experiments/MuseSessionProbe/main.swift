@@ -172,7 +172,7 @@ final class Probe: NSObject, NSApplicationDelegate, WKUIDelegate {
         detachedRun = nil
         detachedProbe?.stopLoading()
         detachedProbe = nil
-        menuBar.button?.title = remaining.map { "Muse ($0)%" } ?? "Muse —"
+        menuBar.button?.title = remaining.map { "Muse \($0)%" } ?? "Muse —"
         menuNote.title = message
         status.stringValue = message
         status.toolTip = message
