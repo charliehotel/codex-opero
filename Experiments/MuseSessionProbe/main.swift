@@ -27,10 +27,9 @@ final class Probe: NSObject, NSApplicationDelegate, WKUIDelegate {
         let panel = NSView()
         let open = NSButton(title: "Open Muse", target: self, action: #selector(openMuse))
         let read = NSButton(title: "Check Usage", target: self, action: #selector(readUsage))
-        let background = NSButton(title: "Test Hidden Refresh", target: self, action: #selector(testHiddenRefresh))
         status.lineBreakMode = .byTruncatingTail
         status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let bar = NSStackView(views: [open, read, background, status])
+        let bar = NSStackView(views: [open, read, status])
         bar.orientation = .horizontal
         bar.spacing = 10
         bar.translatesAutoresizingMaskIntoConstraints = false
@@ -47,7 +46,7 @@ final class Probe: NSObject, NSApplicationDelegate, WKUIDelegate {
             web.bottomAnchor.constraint(equalTo: panel.bottomAnchor)
         ])
         window.minSize = NSSize(width: 620, height: 440)
-        window.title = "Opero · Muse Session Test 2"
+        window.title = "Opero · Muse Session Test 3"
         window.contentView = panel
         window.center()
         window.makeKeyAndOrderFront(nil)
@@ -71,14 +70,10 @@ final class Probe: NSObject, NSApplicationDelegate, WKUIDelegate {
     }
 
     @objc func readUsage() {
-        startCheck(hidden: false)
+        startCheck()
     }
 
-    @objc func testHiddenRefresh() {
-        startCheck(hidden: true)
-    }
-
-    func startCheck(hidden: Bool) {
+    func startCheck() {
         guard !backgroundCheckRunning else { return }
         guard web.url?.scheme == "https", web.url?.host == "muse.ai" else {
             status.stringValue = "Sign in on Muse before checking."
@@ -87,13 +82,8 @@ final class Probe: NSObject, NSApplicationDelegate, WKUIDelegate {
         backgroundCheckRunning = true
         status.stringValue = "Opening Muse Usage…"
         status.toolTip = nil
-        if hidden { window.orderOut(nil) }
         Task { @MainActor in
-            defer {
-                backgroundCheckRunning = false
-                if hidden { window.orderFront(nil) }
-            }
-            if hidden { try? await Task.sleep(for: .milliseconds(500)) }
+            defer { backgroundCheckRunning = false }
             let deadline = Date().addingTimeInterval(12)
             var clicked = Set<String>()
             var reason = "No Usage card appeared."
@@ -112,21 +102,49 @@ final class Probe: NSObject, NSApplicationDelegate, WKUIDelegate {
                     if let remaining = (values?["remaining"] as? NSNumber)?.intValue,
                        let reset = values?["reset"] as? String,
                        let topup = values?["topup"] as? String {
-                        let mode = hidden ? "Hidden check passed" : "Usage found"
-                        status.stringValue = "\(mode) · Weekly \(remaining)% left · \(reset) · \(topup)"
+                        status.stringValue = "Usage found · Weekly \(remaining)% left · \(reset) · \(topup)"
                         status.toolTip = status.stringValue
                         return
                     }
-                    if let step = values?["clicked"] as? String { clicked.insert(step) }
+                    if let step = values?["step"] as? String,
+                       ["menu", "settings", "general"].contains(step),
+                       let x = (values?["x"] as? NSNumber)?.doubleValue,
+                       let y = (values?["y"] as? NSNumber)?.doubleValue {
+                        guard clickInWebView(x: x, y: y) else {
+                            reason = "Keep the test window active during the check."
+                            break
+                        }
+                        clicked.insert(step)
+                    }
                     if let detail = values?["reason"] as? String { reason = detail }
                 } catch {
                     reason = "Could not read Muse yet."
                 }
                 try? await Task.sleep(for: .milliseconds(400))
             } while Date() < deadline
-            status.stringValue = "\(hidden ? "Hidden check stopped" : "Check stopped"): \(reason) Open Settings → General manually to retry."
+            status.stringValue = "Check stopped: \(reason) Open Settings → General manually to retry."
             status.toolTip = status.stringValue
         }
+    }
+
+    @MainActor
+    func clickInWebView(x: Double, y: Double) -> Bool {
+        guard x.isFinite, y.isFinite, window.isKeyWindow, window.isVisible, NSApp.isActive else { return false }
+        let cssScale = web.pageZoom
+        let localY = web.isFlipped ? y * cssScale : web.bounds.height - y * cssScale
+        let local = NSPoint(x: x * cssScale, y: localY)
+        guard web.bounds.contains(local) else { return false }
+        let point = web.convert(local, to: nil)
+        let now = ProcessInfo.processInfo.systemUptime
+        guard let down = NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: [], timestamp: now,
+                                            windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                                            clickCount: 1, pressure: 1),
+              let up = NSEvent.mouseEvent(with: .leftMouseUp, location: point, modifierFlags: [], timestamp: now + 0.01,
+                                          windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                                          clickCount: 1, pressure: 0) else { return false }
+        window.sendEvent(down)
+        window.sendEvent(up)
+        return true
     }
 
     static let usageBody = #"""
@@ -140,8 +158,12 @@ final class Probe: NSObject, NSApplicationDelegate, WKUIDelegate {
         const query = (root, selector) => [...root.querySelectorAll(selector)].filter(enabled);
         const pressUnique = (items, step) => {
           if (items.length !== 1) return null;
-          items[0].click();
-          return {clicked: step, reason: 'Waiting for ' + step + '.'};
+          const rect = items[0].getBoundingClientRect();
+          const x = (rect.left + rect.right) / 2;
+          const y = (rect.top + rect.bottom) / 2;
+          const hit = document.elementFromPoint(x, y);
+          if (!hit || !items[0].contains(hit)) return null;
+          return {step, x, y, reason: 'Pressed ' + step + '; waiting for confirmation.'};
         };
         const controls = 'button,[role="button"],[role="menuitem"],[role="tab"]';
         const dialogs = query(document, '[role="dialog"], dialog');
@@ -196,7 +218,11 @@ final class Probe: NSObject, NSApplicationDelegate, WKUIDelegate {
         }
         if (dialogs.length) return {reason: 'Another dialog is open.'};
         if (!clickedSettings) {
-          const settings = query(document, controls).filter(e => hasName(e, /^(?:설정|settings)$/i));
+          const menuParents = query(document, '[role="menu"],[role="listbox"],[data-state="open"][data-side]');
+          const candidates = menuParents.flatMap(m =>
+            query(m, controls + ',a,[role="option"],[data-slot="dropdown-menu-item"],[tabindex="0"]'));
+          const unique = new Set(candidates.length ? candidates : query(document, controls + ',a'));
+          const settings = [...unique].filter(e => hasName(e, /^(?:설정|settings)$/i));
           const pressed = pressUnique(settings, 'settings');
           if (pressed) return pressed;
         }
@@ -206,11 +232,24 @@ final class Probe: NSObject, NSApplicationDelegate, WKUIDelegate {
             return rect.left < Math.min(180, innerWidth / 3) && rect.bottom > innerHeight * 0.65 &&
               hasName(e, /^(?:메뉴(?:\s*열기)?|더\s*보기|열기\s*메뉴|설정\s*메뉴|menu|open menu|main menu|more|more options|settings menu|account menu|profile menu)$/i);
           });
-          const pressed = pressUnique(menu, 'menu');
+          let pressed = pressUnique(menu, 'menu');
           if (pressed) return pressed;
+          if (menu.length === 0) {
+            // Muse's icon-only sidebar menu is the last control at bottom-left.
+            const corner = query(document, 'button,[role="button"]').filter(e => {
+              const r = e.getBoundingClientRect();
+              return r.left >= 0 && r.right <= Math.min(100, innerWidth / 5) &&
+                r.top >= innerHeight - 85 && r.bottom <= innerHeight &&
+                r.width >= 20 && r.height >= 20 && r.height <= 75 &&
+                !norm(e.innerText) && !e.closest('form, [role="dialog"]') && !!e.querySelector('svg');
+            });
+            pressed = pressUnique(corner, 'menu');
+            if (pressed) return pressed;
+          }
           return {reason: 'Could not identify one menu button.'};
         }
-        return {reason: 'Waiting for the Settings → General panel.'};
+        return {reason: clickedSettings ? 'Settings button was pressed but no Usage panel appeared.'
+                                        : 'Menu button was pressed but no unique Settings item appeared.'};
     """#
 }
 
