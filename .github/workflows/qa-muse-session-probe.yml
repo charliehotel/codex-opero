@@ -13,6 +13,115 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Diagnose windowless WebKit with local HTML only
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          src = Path("Experiments/MuseSessionProbe/main.swift").read_text()
+          js = re.search(r'static let backgroundState = #"""\n(.*?)\n\s*"""#', src, re.S).group(1)
+          origin_guard = "if (location.origin !== 'https://muse.ai') return {signin: true};"
+          assert js.count(origin_guard) == 1
+          Path("fixture-check.js").write_text(js.replace(origin_guard, "", 1))
+          PY
+          cat > "$RUNNER_TEMP/fixture.swift" <<'SWIFT'
+          import AppKit
+          import WebKit
+
+          final class Fixture: NSObject, NSApplicationDelegate, WKNavigationDelegate {
+              var failedNavigation = false
+              var didFinish = false
+
+              func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { didFinish = true }
+              func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { failedNavigation = true }
+              func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { failedNavigation = true }
+
+              func applicationDidFinishLaunching(_ notification: Notification) {
+                  Task { @MainActor in
+                      do {
+                          let js = try String(contentsOfFile: "fixture-check.js", encoding: .utf8)
+                          let expected = ["composer": "ready", "signin": "signin", "shell": "missing"]
+                          for attached in [false, true] {
+                              for (name, body) in [
+                                  ("composer", "<script>setTimeout(()=>{document.body.innerHTML='<textarea aria-label=Message></textarea>'},250)</script>"),
+                                  ("signin", "<input type=password>"),
+                                  ("shell", "<p>Local fixture without a composer</p>")
+                              ] {
+                                  let observed = await self.check(body, js: js, attached: attached, waitForReady: name == "composer")
+                                  let matches = observed == expected[name]
+                                  print((attached ? "hidden-window" : "detached") + " | " + name + " | " + observed + (matches ? " | expected" : " | differs"))
+                              }
+                          }
+                          print("No Muse pages, accounts, or persistent website data were used.")
+                          fflush(stdout)
+                          exit(0)
+                      } catch {
+                          print("Fixture setup error: \(error)")
+                          fflush(stdout)
+                          exit(1)
+                      }
+                  }
+              }
+
+              @MainActor
+              func check(_ body: String, js: String, attached: Bool, waitForReady: Bool) async -> String {
+                  let config = WKWebViewConfiguration()
+                  config.websiteDataStore = .nonPersistent()
+                  config.preferences.inactiveSchedulingPolicy = .none
+                  let rect = NSRect(x: 0, y: 0, width: 1040, height: 700)
+                  let view = WKWebView(frame: rect, configuration: config)
+                  let host = attached ? NSWindow(contentRect: rect, styleMask: [.titled], backing: .buffered, defer: false) : nil
+                  host?.isReleasedWhenClosed = false
+                  host?.contentView = view
+                  defer {
+                      view.stopLoading()
+                      host?.close()
+                  }
+                  didFinish = false
+                  failedNavigation = false
+                  view.navigationDelegate = self
+                  view.loadHTMLString("<!doctype html><meta charset=utf-8><body>" + body + "</body>", baseURL: nil)
+                  let deadline = Date().addingTimeInterval(waitForReady ? 5 : 3)
+                  var result = "navigation-not-finished"
+                  repeat {
+                      if failedNavigation { return "navigation-failed" }
+                      if didFinish {
+                          do {
+                              let state = try await view.callAsyncJavaScript(js, arguments: [:], in: nil, contentWorld: .defaultClient) as? [String: Any]
+                              if state?["signin"] as? Bool == true { return "signin" }
+                              if state?["ready"] as? Bool == true { return "ready" }
+                              result = state == nil ? "unexpected-js-result" : "missing"
+                              if !waitForReady { return result }
+                          } catch { result = "js-evaluation-failed" }
+                      }
+                      try? await Task.sleep(for: .milliseconds(100))
+                  } while Date() < deadline
+                  return result
+              }
+          }
+
+          let app = NSApplication.shared
+          let fixture = Fixture()
+          app.delegate = fixture
+          app.setActivationPolicy(.accessory)
+          withExtendedLifetime(fixture) { app.run() }
+          SWIFT
+          xcrun swiftc -swift-version 5 -framework AppKit -framework WebKit "$RUNNER_TEMP/fixture.swift" -o "$RUNNER_TEMP/fixture"
+          python3 - <<'PY'
+          import os, subprocess
+          from pathlib import Path
+          binary = Path(os.environ["RUNNER_TEMP"]) / "fixture"
+          result = subprocess.run([str(binary)], text=True, capture_output=True, timeout=55)
+          print(result.stdout, end="")
+          print(result.stderr, end="")
+          result.check_returncode()
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write("### Offline WebKit fixture\n\n")
+              for line in result.stdout.splitlines():
+                  summary.write("- " + line.replace(" | ", " / ") + "\n")
+          PY
       - name: Compile and validate temporary app
         shell: bash
         run: |
