@@ -1,6 +1,31 @@
 import AppKit
 import WebKit
 
+private final class BackgroundNavigation: NSObject, WKNavigationDelegate {
+    var committed = false
+    var finished = false
+    var httpError: Int?
+    var failure: String?
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) { committed = true }
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { finished = true }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        failure = "Page load failed (code \((error as NSError).code))."
+    }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        failure = "Could not open the page (code \((error as NSError).code))."
+    }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { failure = "The web page process stopped." }
+    func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        if response.isForMainFrame, let http = response.response as? HTTPURLResponse,
+           !(200..<400).contains(http.statusCode) {
+            httpError = http.statusCode
+        }
+        decisionHandler(.allow)
+    }
+}
+
 final class Probe: NSObject, NSApplicationDelegate, WKUIDelegate {
     let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1040, height: 740),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -9,6 +34,8 @@ final class Probe: NSObject, NSApplicationDelegate, WKUIDelegate {
     var backgroundCheckRunning = false
     var detachedProbe: WKWebView?
     var detachedRun: UUID?
+    private var detachedNavigation: BackgroundNavigation?
+    private var detachedStatus = "Waiting for the page to open."
     let menuBar = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let menuNote = NSMenuItem(title: "Not checked", action: nil, keyEquivalent: "")
     let home = URL(string: "https://muse.ai/")!
@@ -51,13 +78,14 @@ final class Probe: NSObject, NSApplicationDelegate, WKUIDelegate {
             web.bottomAnchor.constraint(equalTo: panel.bottomAnchor)
         ])
         window.minSize = NSSize(width: 620, height: 440)
-        window.title = "Opero · Muse Session Test 6"
+        window.title = "Opero · Muse Session Test 7"
         window.isReleasedWhenClosed = false
         window.contentView = panel
         window.center()
         let menu = NSMenu()
         menuBar.button?.title = "Muse —"
         menu.addItem(menuNote)
+        menu.addItem(NSMenuItem(title: "Muse Test 7", action: nil, keyEquivalent: ""))
         menu.addItem(.separator())
         let refresh = NSMenuItem(title: "Check Usage", action: #selector(testBackgroundUsage), keyEquivalent: "")
         refresh.target = self
@@ -102,6 +130,10 @@ final class Probe: NSObject, NSApplicationDelegate, WKUIDelegate {
         config.preferences.inactiveSchedulingPolicy = .none
         let probe = WKWebView(frame: NSRect(x: 0, y: 0, width: 1040, height: 700), configuration: config)
         let run = UUID()
+        let tracker = BackgroundNavigation()
+        detachedNavigation = tracker
+        probe.navigationDelegate = tracker
+        detachedStatus = "Waiting for the page to open."
         detachedProbe = probe
         detachedRun = run
         menuBar.button?.title = "Muse …"
@@ -111,7 +143,8 @@ final class Probe: NSObject, NSApplicationDelegate, WKUIDelegate {
         probe.load(URLRequest(url: home, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 14))
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
-            self?.completeBackground(run, message: "Background check timed out. No new value.")
+            guard let self else { return }
+            self.completeBackground(run, message: self.detachedStatus + " Check timed out.")
         }
 
         Task { @MainActor [weak self, weak probe] in
@@ -119,18 +152,43 @@ final class Probe: NSObject, NSApplicationDelegate, WKUIDelegate {
             var triedShortcut = false
             var everReady = false
             var everGeneral = false
-            var signedOut = false
+            var evaluatedState = false
+            var evaluateFailed = false
             let deadline = Date().addingTimeInterval(16)
             repeat {
                 guard self.detachedRun == run else { return }
-                if let url = probe.url, url.scheme == "https", url.host == "muse.ai", !probe.isLoading {
+                if let code = tracker.httpError {
+                    self.completeBackground(run, message: "Muse returned HTTP \(code). Check stopped.")
+                    return
+                }
+                if let failure = tracker.failure {
+                    self.completeBackground(run, message: failure)
+                    return
+                }
+                if tracker.committed, let url = probe.url, url.scheme == "https", url.host == "muse.ai" {
+                    if !evaluatedState {
+                        self.detachedStatus = tracker.finished ? "Page loaded; checking page content." :
+                                                               "Page started loading; checking page content."
+                    }
                     do {
                         let state = try await probe.callAsyncJavaScript(Self.backgroundState, arguments: [:],
                                                                       in: nil, contentWorld: .defaultClient) as? [String: Any]
                         guard self.detachedRun == run else { return }
-                        signedOut = state?["signin"] as? Bool == true
-                        if signedOut { break }
-                        everReady = everReady || state?["ready"] as? Bool == true
+                        guard let state, let signedInScreenMissing = state["signin"] as? Bool,
+                              let composerFound = state["ready"] as? Bool else {
+                            evaluateFailed = true
+                            self.detachedStatus = "Page loaded, but the content check returned no result."
+                            try? await Task.sleep(for: .milliseconds(500))
+                            continue
+                        }
+                        evaluatedState = true
+                        if signedInScreenMissing {
+                            self.completeBackground(run, message: "Muse showed a sign-in screen. No login attempted.")
+                            return
+                        }
+                        everReady = everReady || composerFound
+                        self.detachedStatus = everReady ? "Chat input found; checking Settings." :
+                                                         "Page readable; chat input not detected."
                         let values = try await probe.callAsyncJavaScript(Self.usageBody,
                             arguments: ["openedWithShortcut": triedShortcut, "clickedGeneral": false],
                             in: nil, contentWorld: .defaultClient) as? [String: Any]
@@ -149,20 +207,25 @@ final class Probe: NSObject, NSApplicationDelegate, WKUIDelegate {
                                                                    in: nil, contentWorld: .page)
                         }
                     } catch {
-                        // A loading or suspended web process can reject script evaluation.
+                        evaluateFailed = true
+                        if !evaluatedState {
+                            self.detachedStatus = "Page opened, but the content check failed."
+                        }
                     }
                 } else if let url = probe.url, url.scheme == "https", let host = url.host, host != "muse.ai" {
-                    signedOut = true
-                    break
+                    self.completeBackground(run, message: "Muse redirected away from its site. No login attempted.")
+                    return
                 }
                 try? await Task.sleep(for: .milliseconds(500))
             } while Date() < deadline
             let reason: String
-            if signedOut { reason = "Muse sign-in required. Test stopped; no login attempted." }
-            else if everGeneral { reason = "Background Settings opened, but General did not show a Usage card." }
-            else if triedShortcut { reason = "Background page loaded, but Command-comma did not open Usage." }
-            else if !everReady { reason = "Background Muse page did not reach the signed-in chat." }
-            else { reason = "Background Usage was unavailable. No new value." }
+            if everGeneral { reason = "Settings appeared, but the Usage card was not readable." }
+            else if triedShortcut { reason = "Chat input found, but Command-comma did not open Usage." }
+            else if everReady { reason = "Chat input found, but Settings could not be checked." }
+            else if evaluatedState { reason = "Page readable; chat input not detected." }
+            else if evaluateFailed { reason = "Page opened, but the content check failed." }
+            else if tracker.committed { reason = "Page started loading, but no content was read." }
+            else { reason = "Page did not finish opening. No content was read." }
             self.completeBackground(run, message: reason)
         }
     }
@@ -172,6 +235,7 @@ final class Probe: NSObject, NSApplicationDelegate, WKUIDelegate {
         detachedRun = nil
         detachedProbe?.stopLoading()
         detachedProbe = nil
+        detachedNavigation = nil
         menuBar.button?.title = remaining.map { "Muse \($0)%" } ?? "Muse —"
         menuNote.title = message
         status.stringValue = message
